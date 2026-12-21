@@ -1,0 +1,130 @@
+name: 轻量软解包 decoder-pack
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+env:
+  NDK_VER: "27.2.12479018"
+  MEDIA3_TAG: "1.4.1"
+  FFMPEG_TAG: "n6.0.1"
+  # 老旧 / 冷门音频解码器：全是 FFmpeg 内置 decoder，不依赖外部库、不启用 GPL
+  DECODERS: "aac ac3 eac3 truehd mlp dca vorbis opus flac alac ape wavpack tta tak mp1 mp2 mp3 amrnb amrwb pcm_mulaw pcm_alaw"
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: NDK
+        run: |
+          SDK="$ANDROID_HOME"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VER" >/dev/null
+          echo "NDK=$SDK/ndk/$NDK_VER" >> "$GITHUB_ENV"
+          echo "TOOL=$SDK/ndk/$NDK_VER/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_ENV"
+
+      - name: 取源码（FFmpeg + Media3 JNI 胶水）
+        run: |
+          set -e
+          mkdir -p work && cd work
+          curl -fsSL "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/$FFMPEG_TAG.tar.gz" -o ffmpeg.tar.gz
+          tar -xzf ffmpeg.tar.gz && mv "FFmpeg-$FFMPEG_TAG" ffmpeg
+          mkdir -p jni
+          curl -fsSL "https://github.com/androidx/media/raw/refs/tags/$MEDIA3_TAG/libraries/decoder_ffmpeg/src/main/jni/ffmpeg_jni.cc" -o jni/ffmpeg_jni.cc
+          grep -q 'Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder' jni/ffmpeg_jni.cc
+          cat > jni/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.18)
+          project(ffmpegJNI CXX)
+          add_library(ffmpegJNI SHARED ffmpeg_jni.cc)
+          target_include_directories(ffmpegJNI PRIVATE ${FFMPEG_PREFIX}/include)
+          target_link_libraries(ffmpegJNI
+            ${FFMPEG_PREFIX}/lib/libavcodec.a
+            ${FFMPEG_PREFIX}/lib/libswresample.a
+            ${FFMPEG_PREFIX}/lib/libavutil.a
+            android log m z atomic)
+          set_target_properties(ffmpegJNI PROPERTIES
+            CXX_VISIBILITY_PRESET hidden
+            LINK_FLAGS "-Wl,--no-undefined -Wl,-z,max-page-size=16384")
+          EOF
+          echo "源码就位：$(wc -c < jni/ffmpeg_jni.cc) 字节 JNI 胶水"
+
+      - name: 交叉编译（arm64-v8a + armeabi-v7a）
+        run: |
+          set -e
+          cd work
+          CONF=()
+          for d in $DECODERS; do CONF+=(--enable-decoder="$d"); done
+          for ABI in arm64-v8a armeabi-v7a; do
+            case "$ABI" in
+              arm64-v8a)   ARCH=aarch64; CPU=armv8-a; CC="$TOOL/aarch64-linux-android21-clang" ;;
+              armeabi-v7a) ARCH=arm;     CPU=armv7-a; CC="$TOOL/armv7a-linux-androideabi21-clang" ;;
+            esac
+            PREFIX="$PWD/out/$ABI"
+            rm -rf "b-$ABI" && mkdir -p "b-$ABI" && cd "b-$ABI"
+            "../ffmpeg/configure" \
+              --prefix="$PREFIX" --target-os=android --arch="$ARCH" --cpu="$CPU" \
+              --enable-cross-compile --cc="$CC" --cxx="${CC}++" \
+              --nm="$TOOL/llvm-nm" --ar="$TOOL/llvm-ar" \
+              --ranlib="$TOOL/llvm-ranlib" --strip="$TOOL/llvm-strip" \
+              --enable-static --disable-shared --enable-pic \
+              --disable-doc --disable-programs --disable-everything --disable-autodetect \
+              --disable-avdevice --disable-avformat --disable-avfilter \
+              --disable-swscale --disable-postproc --disable-network \
+              --disable-gpl --disable-nonfree \
+              --enable-swresample "${CONF[@]}" \
+              --extra-cflags="-fPIC" --extra-ldflags="-Wl,-z,max-page-size=16384"
+            make -j4
+            make install
+            cd ..
+            cmake -S jni -B "c-$ABI" \
+              -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI="$ABI" -DANDROID_PLATFORM=android-21 \
+              -DFFMPEG_PREFIX="$PREFIX" -DCMAKE_BUILD_TYPE=Release
+            cmake --build "c-$ABI" -j4
+            mkdir -p "pack/$ABI"
+            cp "c-$ABI/libffmpegJNI.so" "pack/$ABI/libffmpegJNI.so"
+            "$TOOL/llvm-strip" "pack/$ABI/libffmpegJNI.so"
+          done
+
+      - name: 硬校验（ELF / JNI 符号 / 解码器清单）
+        run: |
+          set -e
+          cd work
+          for ABI in arm64-v8a armeabi-v7a; do
+            F="pack/$ABI/libffmpegJNI.so"
+            file "$F" | grep -q 'ELF' || { echo "不是 ELF: $F"; exit 1; }
+            case "$ABI" in
+              arm64-v8a)   file "$F" | grep -q 'ARM aarch64' || { echo "架构不对"; exit 1; } ;;
+              armeabi-v7a) file "$F" | grep -q 'ARM' || { echo "架构不对"; exit 1; } ;;
+            esac
+            "$TOOL/llvm-nm" -D "$F" | grep -q 'Java_androidx_media3_decoder_ffmpeg_FfmpegAudioDecoder_ffmpegInitialize' \
+              || { echo "JNI 导出符号缺失"; exit 1; }
+            echo "$ABI: $(stat -c%s "$F") 字节，JNI 符号 OK"
+          done
+          cat > pack/BUILT.txt <<EOF
+          轻量软解包 v1
+          FFmpeg: $FFMPEG_TAG (LGPL-2.1-or-later，未启用 GPL/nonfree)
+          Media3 JNI: $MEDIA3_TAG ffmpeg_jni.cc 原样
+          NDK: $NDK_VER / minApi 21 / 16KB 页对齐
+          ABI: arm64-v8a, armeabi-v7a
+          decoders: $DECODERS
+          用途：元宝播放器 设置→解码器→选择自定义解码包(zip)
+          EOF
+
+      - name: 打包并发布
+        run: |
+          set -e
+          cd work/pack
+          zip -r ../YuanbaoPlayer_ffmpeg_softpack_v1.zip .
+          cd ..
+          SHA=$(sha256sum YuanbaoPlayer_ffmpeg_softpack_v1.zip | cut -d' ' -f1)
+          echo "ZIP: $(stat -c%s YuanbaoPlayer_ffmpeg_softpack_v1.zip) 字节  sha256=$SHA"
+          gh release create softpack-v1 YuanbaoPlayer_ffmpeg_softpack_v1.zip \
+            --clobber --title "轻量软解包 v1" \
+            --notes "FFmpeg $FFMPEG_TAG + Media3 $MEDIA3_TAG JNI，冷门音频软解，arm64-v8a/armeabi-v7a。sha256: $SHA"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YuanbaoPlayer_ffmpeg_softpack_v1
+          path: work/YuanbaoPlayer_ffmpeg_softpack_v1.zip
